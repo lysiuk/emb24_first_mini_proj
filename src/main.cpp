@@ -1,200 +1,163 @@
-#include <Arduino.h>
-#include <cstdint>
+#include <stdint.h>
+#include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_log.h"
+#include "esp_err.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
-#define LDR_PIN    4
-#define RELAY_PIN 13
-#define BOOT_PIN   0
-#define LED_PIN RGB_BUILTIN
+constexpr adc_channel_t LDR_CHANNEL = ADC_CHANNEL_8;
+constexpr gpio_num_t LED_PIN = GPIO_NUM_13;
+constexpr uint32_t SAMPLE_INTERVAL_MS = 100;
+constexpr uint8_t SMA_WINDOW_SIZE = 10;
+constexpr int DARK_THRESHOLD = 1500;
+constexpr int LIGHT_THRESHOLD = 2000;
 
-const uint16_t THRESHOLD_DARK  = 1800;
-const uint16_t THRESHOLD_LIGHT = 2400;
-const uint8_t LED_BRIGHTNESS = 30;
+static_assert(DARK_THRESHOLD < LIGHT_THRESHOLD);
+static_assert(SMA_WINDOW_SIZE > 0);
 
-enum WorkMode {
-  MODE_AUTO,
-  MODE_ALWAYS_ON,
-  MODE_ALWAYS_OFF
+static const char *TAG = "LDR";
+static adc_oneshot_unit_handle_t adc_handle = nullptr;
+static bool led_state = false;
+
+class SMAFilter
+{
+private:
+    int buffer[SMA_WINDOW_SIZE] = {};
+    uint8_t index = 0;
+    uint8_t count = 0;
+    int32_t sum = 0;
+
+public:
+    int update(int value)
+    {
+        sum -= buffer[index];
+
+        buffer[index] = value;
+        sum += value;
+
+        index = (index + 1) % SMA_WINDOW_SIZE;
+
+        if (count < SMA_WINDOW_SIZE)
+        {
+            count++;
+        }
+
+        return sum / count;
+    }
 };
 
-WorkMode currentMode = MODE_AUTO;
+static SMAFilter sma_filter;
 
-bool relayState = false;
-bool lastButtonReading = HIGH;
-bool buttonState = HIGH;
+static void led_init()
+{
+    gpio_config_t config = {};
 
-const uint8_t DEBOUNCE_DELAY = 50;
+    config.pin_bit_mask = (1ULL << LED_PIN);
+    config.mode = GPIO_MODE_OUTPUT;
+    config.pull_up_en = GPIO_PULLUP_DISABLE;
+    config.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    config.intr_type = GPIO_INTR_DISABLE;
 
-uint32_t lastDebounceTime = 0;
-uint32_t lastPrintTime = 0;
-
-
-// =====================================================
-// RGB LED
-// =====================================================
-void setModeLed() {
-  switch (currentMode) {
-    // Auto -> green
-    case MODE_AUTO:
-      neopixelWrite(
-        LED_PIN,
-        0,
-        LED_BRIGHTNESS,
-        0
-      );
-      break;
-    // Always ON -> blue
-    case MODE_ALWAYS_ON:
-      neopixelWrite(
-        LED_PIN,
-        0,
-        0,
-        LED_BRIGHTNESS
-      );
-      break;
-    // Off -> red
-    case MODE_ALWAYS_OFF:
-      neopixelWrite(
-        LED_PIN,
-        LED_BRIGHTNESS,
-        0,
-        0
-      );
-      break;
-  }
+    ESP_ERROR_CHECK(gpio_config(&config));
+    ESP_ERROR_CHECK(gpio_set_level(LED_PIN, 0));
 }
 
-// =====================================================
-// Relay control
-// =====================================================
-void setRelay(bool state) {
-  relayState = state;
+static void led_set(bool state)
+{
+    ESP_ERROR_CHECK(gpio_set_level(LED_PIN, state ? 1 : 0));
 
-  digitalWrite(
-    RELAY_PIN,
-    relayState ? HIGH : LOW
-  );
+    led_state = state;
+
+    ESP_LOGI(TAG, "LED: %s", state ? "ON" : "OFF");
 }
 
+static void adc_init()
+{
+    adc_oneshot_unit_init_cfg_t unit_config = {};
 
-// =====================================================
-// Mode name
-// =====================================================
-const char* getModeName() {
-  switch (currentMode) {
-    case MODE_AUTO:
-      return "AUTO";
-    case MODE_ALWAYS_ON:
-      return "ALWAYS ON";
-    case MODE_ALWAYS_OFF:
-      return "ALWAYS OFF";
-  }
+    unit_config.unit_id = ADC_UNIT_1;
+    unit_config.ulp_mode = ADC_ULP_MODE_DISABLE;
 
-  return "UNKNOWN";
+    ESP_ERROR_CHECK(
+        adc_oneshot_new_unit(&unit_config, &adc_handle)
+    );
+
+    adc_oneshot_chan_cfg_t channel_config = {};
+
+    channel_config.bitwidth = ADC_BITWIDTH_12;
+    channel_config.atten = ADC_ATTEN_DB_12;
+
+    ESP_ERROR_CHECK(
+        adc_oneshot_config_channel(
+            adc_handle,
+            LDR_CHANNEL,
+            &channel_config
+        )
+    );
 }
 
-// =====================================================
-// Mode switch
-// =====================================================
-void nextMode() {
-  switch (currentMode) {
-    case MODE_AUTO:
-      currentMode = MODE_ALWAYS_ON;
-      break;
-    case MODE_ALWAYS_ON:
-      currentMode = MODE_ALWAYS_OFF;
-      break;
-    case MODE_ALWAYS_OFF:
-      currentMode = MODE_AUTO;
-      break;
-  }
-
-  setModeLed();
-
-  Serial.println();
-  Serial.print("MODE -> ");
-  Serial.println(getModeName());
-  Serial.println();
-}
-
-// =====================================================
-// Boot btn control
-// =====================================================
-void handleButton() {
-  bool reading = digitalRead(BOOT_PIN);
-
-  if (reading != lastButtonReading) {
-    lastDebounceTime = millis();
-    lastButtonReading = reading;
-  }
-
-  if ((millis() - lastDebounceTime) > DEBOUNCE_DELAY) {
-    if (reading != buttonState) {
-      buttonState = reading;
-
-      if (buttonState == LOW) {
-        nextMode();
-      }
+static void update_led(int filtered_value)
+{
+    if (!led_state && filtered_value <= DARK_THRESHOLD)
+    {
+        led_set(true);
     }
-  }
+
+    else if (led_state && filtered_value >= LIGHT_THRESHOLD)
+    {
+        led_set(false);
+    }
 }
 
-void setup() {
-  Serial.begin(115200);
+extern "C" void app_main(void)
+{
+    led_init();
+    adc_init();
 
-  pinMode(RELAY_PIN, OUTPUT);
-  pinMode(BOOT_PIN, INPUT_PULLUP);
-  pinMode(LDR_PIN, INPUT);
+    ESP_LOGI(TAG, "LDR monitoring started");
+    ESP_LOGI(TAG, "SMA window: %d", SMA_WINDOW_SIZE);
+    ESP_LOGI(TAG, "Dark threshold: %d", DARK_THRESHOLD);
+    ESP_LOGI(TAG, "Light threshold: %d", LIGHT_THRESHOLD);
 
-  analogReadResolution(12);
-  analogSetPinAttenuation(LDR_PIN, ADC_11db);
+    TickType_t last_wake_time = xTaskGetTickCount();
 
-  setRelay(false);
+    while (true)
+    {
+        int raw_value = 0;
 
-  currentMode = MODE_AUTO;
+        esp_err_t result = adc_oneshot_read(
+            adc_handle,
+            LDR_CHANNEL,
+            &raw_value
+        );
 
-  setModeLed();
+        if (result == ESP_OK)
+        {
+            int filtered_value = sma_filter.update(raw_value);
 
-  Serial.println();
-  Serial.println("==========================");
-  Serial.println(" Light Relay Controller");
-  Serial.println("==========================");
-  Serial.println();
+            update_led(filtered_value);
 
-  Serial.println("Mode: AUTO");
-}
+            ESP_LOGI(
+                TAG,
+                "RAW: %4d | SMA: %4d | LED: %s",
+                raw_value,
+                filtered_value,
+                led_state ? "ON" : "OFF"
+            );
+        }
+        else
+        {
+            ESP_LOGE(
+                TAG,
+                "ADC read failed: %s",
+                esp_err_to_name(result)
+            );
+        }
 
-void loop() {
-  handleButton();
-
-  int adcValue = analogRead(LDR_PIN);
-
-  switch (currentMode) {
-    case MODE_AUTO:
-      if (adcValue < THRESHOLD_DARK) {
-        setRelay(true);
-      }
-      else if (adcValue > THRESHOLD_LIGHT) {
-        setRelay(false);
-      }
-      break;
-    case MODE_ALWAYS_ON:
-      setRelay(true);
-      break;
-    case MODE_ALWAYS_OFF:
-      setRelay(false);
-      break;
-  }
-
-  if (millis() - lastPrintTime >= 500) {
-    lastPrintTime = millis();
-
-    Serial.print("ADC: ");
-    Serial.print(adcValue);
-
-    Serial.print(" | Mode: ");
-    Serial.print(getModeName());
-
-    Serial.print(" | Relay: ");
-    Serial.println(relayState ? "ON" : "OFF");
-  }
+        vTaskDelayUntil(
+            &last_wake_time,
+            pdMS_TO_TICKS(SAMPLE_INTERVAL_MS)
+        );
+    }
 }
