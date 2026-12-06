@@ -1,200 +1,151 @@
-#include <Arduino.h>
-#include <cstdint>
+#include <stdint.h>
+#include "driver/gpio.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_err.h"
 
-#define LDR_PIN    4
-#define RELAY_PIN 13
-#define BOOT_PIN   0
-#define LED_PIN RGB_BUILTIN
+constexpr gpio_num_t FAN_PIN = GPIO_NUM_13;
+constexpr gpio_num_t LED_PIN = GPIO_NUM_4;
+constexpr bool RELAY_ACTIVE_HIGH = true;
+constexpr bool DEBUG_MODE = true;
+constexpr uint64_t SECOND = 1000000ULL;
+constexpr uint64_t MINUTE = 60 * SECOND;
+constexpr uint64_t HOUR = 60 * MINUTE;
+constexpr uint64_t FAN_PERIOD = DEBUG_MODE ? 20 * SECOND : HOUR;
+constexpr uint64_t FAN_WORK_TIME = DEBUG_MODE ? 5 * SECOND : 15 * MINUTE;
 
-const uint16_t THRESHOLD_DARK  = 1800;
-const uint16_t THRESHOLD_LIGHT = 2400;
-const uint8_t LED_BRIGHTNESS = 30;
+static_assert(
+    FAN_WORK_TIME > 0 && FAN_WORK_TIME < FAN_PERIOD,
+    "Invalid fan timing configuration"
+);
 
-enum WorkMode {
-  MODE_AUTO,
-  MODE_ALWAYS_ON,
-  MODE_ALWAYS_OFF
-};
+static const char *TAG = "FAN";
+static esp_timer_handle_t period_timer = nullptr;
+static esp_timer_handle_t fan_off_timer = nullptr;
+static bool fan_running = false;
+static uint32_t cycle_counter = 0;
 
-WorkMode currentMode = MODE_AUTO;
+static void fan_set(bool state)
+{
+    gpio_set_level(
+        FAN_PIN,
+        state == RELAY_ACTIVE_HIGH ? 1 : 0
+    );
 
-bool relayState = false;
-bool lastButtonReading = HIGH;
-bool buttonState = HIGH;
+    gpio_set_level(LED_PIN, state ? 1 : 0);
 
-const uint8_t DEBOUNCE_DELAY = 50;
-
-uint32_t lastDebounceTime = 0;
-uint32_t lastPrintTime = 0;
-
-
-// =====================================================
-// RGB LED
-// =====================================================
-void setModeLed() {
-  switch (currentMode) {
-    // Auto -> green
-    case MODE_AUTO:
-      neopixelWrite(
-        LED_PIN,
-        0,
-        LED_BRIGHTNESS,
-        0
-      );
-      break;
-    // Always ON -> blue
-    case MODE_ALWAYS_ON:
-      neopixelWrite(
-        LED_PIN,
-        0,
-        0,
-        LED_BRIGHTNESS
-      );
-      break;
-    // Off -> red
-    case MODE_ALWAYS_OFF:
-      neopixelWrite(
-        LED_PIN,
-        LED_BRIGHTNESS,
-        0,
-        0
-      );
-      break;
-  }
+    fan_running = state;
 }
 
-// =====================================================
-// Relay control
-// =====================================================
-void setRelay(bool state) {
-  relayState = state;
+static void gpio_init()
+{
+    gpio_config_t config = {};
 
-  digitalWrite(
-    RELAY_PIN,
-    relayState ? HIGH : LOW
-  );
+    config.pin_bit_mask = (1ULL << FAN_PIN) | (1ULL << LED_PIN);
+
+    config.mode = GPIO_MODE_OUTPUT;
+    config.pull_up_en = GPIO_PULLUP_DISABLE;
+    config.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    config.intr_type = GPIO_INTR_DISABLE;
+
+    ESP_ERROR_CHECK(gpio_config(&config));
+
+    fan_set(false);
 }
 
+static void fan_off_callback(void *arg)
+{
+    fan_set(false);
 
-// =====================================================
-// Mode name
-// =====================================================
-const char* getModeName() {
-  switch (currentMode) {
-    case MODE_AUTO:
-      return "AUTO";
-    case MODE_ALWAYS_ON:
-      return "ALWAYS ON";
-    case MODE_ALWAYS_OFF:
-      return "ALWAYS OFF";
-  }
-
-  return "UNKNOWN";
+    ESP_LOGI(TAG, "Fan OFF");
 }
 
-// =====================================================
-// Mode switch
-// =====================================================
-void nextMode() {
-  switch (currentMode) {
-    case MODE_AUTO:
-      currentMode = MODE_ALWAYS_ON;
-      break;
-    case MODE_ALWAYS_ON:
-      currentMode = MODE_ALWAYS_OFF;
-      break;
-    case MODE_ALWAYS_OFF:
-      currentMode = MODE_AUTO;
-      break;
-  }
-
-  setModeLed();
-
-  Serial.println();
-  Serial.print("MODE -> ");
-  Serial.println(getModeName());
-  Serial.println();
-}
-
-// =====================================================
-// Boot btn control
-// =====================================================
-void handleButton() {
-  bool reading = digitalRead(BOOT_PIN);
-
-  if (reading != lastButtonReading) {
-    lastDebounceTime = millis();
-    lastButtonReading = reading;
-  }
-
-  if ((millis() - lastDebounceTime) > DEBOUNCE_DELAY) {
-    if (reading != buttonState) {
-      buttonState = reading;
-
-      if (buttonState == LOW) {
-        nextMode();
-      }
+static void fan_on_callback(void *arg)
+{
+    if (fan_running)
+    {
+        ESP_LOGW(TAG, "Fan is already running");
+        return;
     }
-  }
+
+    fan_set(true);
+
+    esp_err_t result = esp_timer_start_once(
+        fan_off_timer,
+        FAN_WORK_TIME
+    );
+
+    if (result != ESP_OK)
+    {
+        fan_set(false);
+
+        ESP_LOGE(
+            TAG,
+            "Failed to start OFF timer: %s",
+            esp_err_to_name(result)
+        );
+
+        return;
+    }
+
+    cycle_counter++;
+
+    ESP_LOGI(
+        TAG,
+        "Fan ON | Cycle #%lu",
+        static_cast<unsigned long>(cycle_counter)
+    );
 }
 
-void setup() {
-  Serial.begin(115200);
+static void timers_init()
+{
+    esp_timer_create_args_t off_args = {};
 
-  pinMode(RELAY_PIN, OUTPUT);
-  pinMode(BOOT_PIN, INPUT_PULLUP);
-  pinMode(LDR_PIN, INPUT);
+    off_args.callback = fan_off_callback;
+    off_args.dispatch_method = ESP_TIMER_TASK;
+    off_args.name = "fan_off";
 
-  analogReadResolution(12);
-  analogSetPinAttenuation(LDR_PIN, ADC_11db);
+    ESP_ERROR_CHECK(
+        esp_timer_create(
+            &off_args,
+            &fan_off_timer
+        )
+    );
 
-  setRelay(false);
+    esp_timer_create_args_t period_args = {};
 
-  currentMode = MODE_AUTO;
+    period_args.callback = fan_on_callback;
+    period_args.dispatch_method = ESP_TIMER_TASK;
+    period_args.name = "fan_period";
+    period_args.skip_unhandled_events = true;
 
-  setModeLed();
+    ESP_ERROR_CHECK(
+        esp_timer_create(
+            &period_args,
+            &period_timer
+        )
+    );
 
-  Serial.println();
-  Serial.println("==========================");
-  Serial.println(" Light Relay Controller");
-  Serial.println("==========================");
-  Serial.println();
-
-  Serial.println("Mode: AUTO");
+    ESP_ERROR_CHECK(
+        esp_timer_start_periodic(
+            period_timer,
+            FAN_PERIOD
+        )
+    );
 }
 
-void loop() {
-  handleButton();
+extern "C" void app_main(void)
+{
+    gpio_init();
+    timers_init();
 
-  int adcValue = analogRead(LDR_PIN);
+    ESP_LOGI(TAG, "Fan controller initialized");
 
-  switch (currentMode) {
-    case MODE_AUTO:
-      if (adcValue < THRESHOLD_DARK) {
-        setRelay(true);
-      }
-      else if (adcValue > THRESHOLD_LIGHT) {
-        setRelay(false);
-      }
-      break;
-    case MODE_ALWAYS_ON:
-      setRelay(true);
-      break;
-    case MODE_ALWAYS_OFF:
-      setRelay(false);
-      break;
-  }
+    ESP_LOGI(
+        TAG,
+        "Mode: %s",
+        DEBUG_MODE ? "DEBUG" : "NORMAL"
+    );
 
-  if (millis() - lastPrintTime >= 500) {
-    lastPrintTime = millis();
-
-    Serial.print("ADC: ");
-    Serial.print(adcValue);
-
-    Serial.print(" | Mode: ");
-    Serial.print(getModeName());
-
-    Serial.print(" | Relay: ");
-    Serial.println(relayState ? "ON" : "OFF");
-  }
+    fan_on_callback(nullptr);
 }
